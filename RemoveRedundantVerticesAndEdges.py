@@ -5,8 +5,12 @@
 # 対象: 選択オブジェクトのみ
 # UV・頂点カラー・マテリアル境界は無視する（マテリアル自体は片方の面から引き継ぐ）
 # 部分的にだけ接する面（辺が1面にしか属していない場合）は対象外
+#
+# 速度対策: 頂点座標と面を最初に1回だけ読み込み、全ての判定・削除を
+# メモリ上で行い、最後に結果の面をまとめて書き戻す。
 
 import math
+from collections import deque
 
 # 閾値（度）。直線・同一平面とみなす角度の許容差
 ANGLE_TOL_DEG = 0.1
@@ -17,6 +21,8 @@ CROSS_LENGTH_MIN = 0.001
 # 法線の標準偏差がこれを超える面は、平面とはみなさない
 NORMAL_STD_MAX = 0.1
 
+_COS_TOL = math.cos(math.radians(ANGLE_TOL_DEG))
+
 
 def get_target_object(doc):
     idx = doc.currentObjectIndex
@@ -26,7 +32,6 @@ def get_target_object(doc):
 
 
 def clean_index(index):
-    # 同じ頂点が連続する場合は詰める
     cleaned = []
     for i in index:
         if not cleaned or cleaned[-1] != i:
@@ -36,131 +41,161 @@ def clean_index(index):
     return cleaned
 
 
-def pos(obj, vi):
-    p = obj.vertex[vi].getPos()
-    return (p.x, p.y, p.z)
+class Mesh(object):
+    # positions: 頂点番号 -> (x, y, z) または None
+    # faces: 面ID -> 頂点番号のリスト
+    # materials: 面ID -> マテリアル
+    def __init__(self, positions, faces, materials):
+        self.positions = positions
+        self.faces = faces
+        self.materials = materials
+        self.next_face_id = (max(faces) + 1) if faces else 0
+        self.normal_cache = {}
+
+    def add_face(self, index, material):
+        fi = self.next_face_id
+        self.next_face_id += 1
+        self.faces[fi] = index
+        self.materials[fi] = material
+        return fi
+
+    def remove_face(self, fi):
+        del self.faces[fi]
+        del self.materials[fi]
+        self.normal_cache.pop(fi, None)
 
 
-def merge_duplicate_vertices(obj):
-    # 座標が完全一致する頂点を、最初に現れた頂点に統合する
-    # 戻り値: 統合して消えた重複頂点の数
+def merge_duplicate_vertices(mesh):
     canonical = {}
     replace = {}
-    for vi in range(obj.numVertex):
-        vert = obj.vertex[vi]
-        if vert is None:
+    for vi, p in enumerate(mesh.positions):
+        if p is None:
             continue
-        key = pos(obj, vi)
-        if key in canonical:
-            replace[vi] = canonical[key]
+        if p in canonical:
+            replace[vi] = canonical[p]
         else:
-            canonical[key] = vi
-
+            canonical[p] = vi
     if not replace:
         return 0
-
-    old_faces = []
-    for fi in range(obj.numFace):
-        face = obj.face[fi]
-        if face is None:
-            continue
-        index = list(face.index)
+    for fi in list(mesh.faces):
+        index = mesh.faces[fi]
         if not any(i in replace for i in index):
             continue
-        old_faces.append(fi)
         new_index = clean_index([replace.get(i, i) for i in index])
-        # 2頂点以下になる面は作り直さない（削除のみ）
-        # 同じ頂点が2回現れる面は異常な面として無視する
         if len(new_index) >= 3 and len(set(new_index)) == len(new_index):
-            new_fi = obj.addFace(new_index)
-            obj.face[new_fi].material = face.material
-
-    for fi in sorted(old_faces, reverse=True):
-        obj.deleteFace(fi, 1)
-
+            mesh.faces[fi] = new_index
+        else:
+            mesh.remove_face(fi)
     return len(replace)
 
 
-def find_vertex_candidate(obj):
-    # 面の周回から、各頂点の隣接頂点を集める
+def is_collinear(positions, vi, a, b):
+    p = positions[vi]
+    pa = positions[a]
+    pb = positions[b]
+    if p is None or pa is None or pb is None:
+        return False
+    ax, ay, az = pa[0] - p[0], pa[1] - p[1], pa[2] - p[2]
+    bx, by, bz = pb[0] - p[0], pb[1] - p[1], pb[2] - p[2]
+    la = math.sqrt(ax * ax + ay * ay + az * az)
+    lb = math.sqrt(bx * bx + by * by + bz * bz)
+    if la == 0.0 or lb == 0.0:
+        return False
+    cosang = (ax * bx + ay * by + az * bz) / (la * lb)
+    # 角度が180度+-許容差 <=> cos が -cos(許容差) 以下
+    return cosang <= -_COS_TOL
+
+
+def edge_key(a, b):
+    return (a, b) if a < b else (b, a)
+
+
+def remove_collinear_vertices(mesh):
+    # 接続辺がちょうど2本で直線上の頂点を、候補キューで順に削除する。
+    # 削除の影響を受ける頂点だけを再判定する。
     neighbors = {}
-    for fi in range(obj.numFace):
-        face = obj.face[fi]
-        if face is None:
-            continue
-        index = list(face.index)
+    vertex_faces = {}
+    edge_count = {}
+    for fi, index in mesh.faces.items():
         n = len(index)
         for i in range(n):
             a = index[i]
             b = index[(i + 1) % n]
+            vertex_faces.setdefault(a, set()).add(fi)
             if a == b:
                 continue
+            key = edge_key(a, b)
+            edge_count[key] = edge_count.get(key, 0) + 1
             neighbors.setdefault(a, set()).add(b)
             neighbors.setdefault(b, set()).add(a)
 
-    for vi, nb in neighbors.items():
-        if len(nb) != 2:
+    def change_edge(a, b, delta, queue):
+        if a == b:
+            return
+        key = edge_key(a, b)
+        count = edge_count.get(key, 0) + delta
+        if count <= 0:
+            edge_count.pop(key, None)
+            if a in neighbors:
+                neighbors[a].discard(b)
+            if b in neighbors:
+                neighbors[b].discard(a)
+        else:
+            edge_count[key] = count
+            neighbors.setdefault(a, set()).add(b)
+            neighbors.setdefault(b, set()).add(a)
+        queue.append(a)
+        queue.append(b)
+
+    removed = 0
+    queue = deque(v for v, nb in neighbors.items() if len(nb) == 2)
+    in_queue = set(queue)
+    while queue:
+        vi = queue.popleft()
+        in_queue.discard(vi)
+        nb = neighbors.get(vi)
+        if not nb or len(nb) != 2:
             continue
         a, b = tuple(nb)
-        if obj.vertex[vi] is None or obj.vertex[a] is None or obj.vertex[b] is None:
+        if not is_collinear(mesh.positions, vi, a, b):
             continue
-        p = pos(obj, vi)
-        pa = pos(obj, a)
-        pb = pos(obj, b)
-        ax, ay, az = pa[0] - p[0], pa[1] - p[1], pa[2] - p[2]
-        bx, by, bz = pb[0] - p[0], pb[1] - p[1], pb[2] - p[2]
-        la = math.sqrt(ax * ax + ay * ay + az * az)
-        lb = math.sqrt(bx * bx + by * by + bz * bz)
-        if la == 0.0 or lb == 0.0:
+        # vi を含む面から vi を取り除く
+        affected = list(vertex_faces.get(vi, ()))
+        if not affected:
             continue
-        cosang = (ax * bx + ay * by + az * bz) / (la * lb)
-        cosang = max(-1.0, min(1.0, cosang))
-        angle = math.degrees(math.acos(cosang))
-        if abs(180.0 - angle) <= ANGLE_TOL_DEG:
-            return vi
-    return None
-
-
-def delete_vertex(obj, vi):
-    vert = obj.vertex[vi]
-    face_indices = list(vert.faces)
-
-    for fi in face_indices:
-        face = obj.face[fi]
-        if face is None:
-            continue
-        new_index = clean_index([i for i in face.index if i != vi])
-        if len(new_index) >= 3:
-            new_fi = obj.addFace(new_index)
-            obj.face[new_fi].material = face.material
-
-    for fi in sorted(face_indices, reverse=True):
-        obj.deleteFace(fi, 1)
-
-
-def face_normal(obj, index):
-    # Newell法による法線。面が平面でない場合は近似になる
-    nx = ny = nz = 0.0
-    n = len(index)
-    for i in range(n):
-        p = pos(obj, index[i])
-        q = pos(obj, index[(i + 1) % n])
-        nx += (p[1] - q[1]) * (p[2] + q[2])
-        ny += (p[2] - q[2]) * (p[0] + q[0])
-        nz += (p[0] - q[0]) * (p[1] + q[1])
-    length = math.sqrt(nx * nx + ny * ny + nz * nz)
-    if length == 0.0:
-        return None
-    return (nx / length, ny / length, nz / length)
+        touched = deque()
+        for fi in affected:
+            index = mesh.faces.get(fi)
+            if index is None or vi not in index:
+                continue
+            n = len(index)
+            for i in range(n):
+                change_edge(index[i], index[(i + 1) % n], -1, touched)
+                vertex_faces[index[i]].discard(fi)
+            new_index = clean_index([i for i in index if i != vi])
+            if len(new_index) >= 3:
+                mesh.faces[fi] = new_index
+                mesh.normal_cache.pop(fi, None)
+                m = len(new_index)
+                for i in range(m):
+                    change_edge(new_index[i], new_index[(i + 1) % m], 1, touched)
+                    vertex_faces.setdefault(new_index[i], set()).add(fi)
+            else:
+                mesh.remove_face(fi)
+        vertex_faces.pop(vi, None)
+        neighbors.pop(vi, None)
+        removed += 1
+        for v in touched:
+            if v != vi and v not in in_queue and len(neighbors.get(v, ())) == 2:
+                queue.append(v)
+                in_queue.add(v)
+    return removed
 
 
 def largest_eigenpair(matrix):
-    # 対称行列の最大固有値と、それに対応する固有ベクトルを
-    # Jacobi法で求める
     a = [row[:] for row in matrix]
     v = [[1.0 if i == j else 0.0 for j in range(3)] for i in range(3)]
     for _ in range(50):
-        # 非対角成分のうち絶対値が最大のものを探す
         p, q, largest = 0, 1, abs(a[0][1])
         if abs(a[0][2]) > largest:
             p, q, largest = 0, 2, abs(a[0][2])
@@ -171,7 +206,7 @@ def largest_eigenpair(matrix):
         if a[p][p] == a[q][q]:
             theta = math.pi / 4.0
         else:
-            theta = 0.5 * math.atan2(2.0 * a[p][q], a[p][p] - a[q][q])
+            theta = 0.5 * math.atan2(2.0 * a[p][q], a[q][q] - a[p][p])
         c = math.cos(theta)
         s = math.sin(theta)
         for k in range(3):
@@ -197,47 +232,55 @@ def largest_eigenpair(matrix):
     return a[i][i], tuple(x / length for x in vector)
 
 
-def face_planar_normal(obj, fi, cache):
-    # 面の平面の度合いを評価し、ほぼ平面とみなせる場合に法線を返す。
-    # 平面とはみなせない場合は None を返す。
-    # 各頂点 B について、法線 AB x BC をサンプルとし、
-    # その長さを重みとして、向きのない軸としての分散を求める。
+def face_planar_normal(mesh, fi):
+    cache = mesh.normal_cache
     if fi in cache:
         return cache[fi]
-    index = list(obj.face[fi].index)
+    index = mesh.faces[fi]
+    positions = mesh.positions
     n = len(index)
-    matrix = [[0.0] * 3 for _ in range(3)]
+    # 座標を先に並べて、同じ頂点を繰り返し引かない
+    pts = [positions[i] for i in index]
+    m00 = m01 = m02 = m11 = m12 = m22 = 0.0
     total_weight = 0.0
-    signed = [0.0, 0.0, 0.0]
-    for i in range(n):
-        pa = pos(obj, index[i - 1])
-        pb = pos(obj, index[i])
-        pc = pos(obj, index[(i + 1) % n])
-        ab = (pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2])
-        bc = (pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2])
-        cross = (ab[1] * bc[2] - ab[2] * bc[1],
-                 ab[2] * bc[0] - ab[0] * bc[2],
-                 ab[0] * bc[1] - ab[1] * bc[0])
-        length = math.sqrt(sum(x * x for x in cross))
-        if length <= CROSS_LENGTH_MIN:
-            continue
-        unit = tuple(x / length for x in cross)
-        for r in range(3):
-            signed[r] += cross[r]
-            for c_ in range(3):
-                matrix[r][c_] += length * unit[r] * unit[c_]
-        total_weight += length
+    sx = sy = sz = 0.0
     result = None
+    if all(p is not None for p in pts):
+        for i in range(n):
+            pa = pts[i - 1]
+            pb = pts[i]
+            pc = pts[(i + 1) % n]
+            abx, aby, abz = pb[0] - pa[0], pb[1] - pa[1], pb[2] - pa[2]
+            bcx, bcy, bcz = pc[0] - pb[0], pc[1] - pb[1], pc[2] - pb[2]
+            cx = aby * bcz - abz * bcy
+            cy = abz * bcx - abx * bcz
+            cz = abx * bcy - aby * bcx
+            length = math.sqrt(cx * cx + cy * cy + cz * cz)
+            if length <= CROSS_LENGTH_MIN:
+                continue
+            inv = 1.0 / length
+            ux, uy, uz = cx * inv, cy * inv, cz * inv
+            sx += cx
+            sy += cy
+            sz += cz
+            # 重み length、サンプル unit の外積。length * u * u = c * u
+            m00 += cx * ux
+            m01 += cx * uy
+            m02 += cx * uz
+            m11 += cy * uy
+            m12 += cy * uz
+            m22 += cz * uz
+            total_weight += length
     if total_weight > 0.0:
-        for r in range(3):
-            for c_ in range(3):
-                matrix[r][c_] /= total_weight
+        inv_total = 1.0 / total_weight
+        matrix = [[m00 * inv_total, m01 * inv_total, m02 * inv_total],
+                  [m01 * inv_total, m11 * inv_total, m12 * inv_total],
+                  [m02 * inv_total, m12 * inv_total, m22 * inv_total]]
         eigenvalue, normal = largest_eigenpair(matrix)
         if eigenvalue is not None:
             variance = max(0.0, 1.0 - eigenvalue)
             if math.sqrt(variance) <= NORMAL_STD_MAX:
-                # 法線の向きは頂点の順番に合わせる
-                dot = sum(normal[r] * signed[r] for r in range(3))
+                dot = normal[0] * sx + normal[1] * sy + normal[2] * sz
                 if dot < 0.0:
                     normal = tuple(-x for x in normal)
                 if dot != 0.0:
@@ -245,109 +288,18 @@ def face_planar_normal(obj, fi, cache):
     cache[fi] = result
     return result
 
-def chain(index, start, end):
-    # indexを周回して start から end までの頂点列を返す（両端を含む）
-    i = index.index(start)
-    result = []
-    while True:
-        v = index[i % len(index)]
-        result.append(v)
-        if v == end:
-            return result
-        i += 1
 
-
-def find_edge_candidate(obj):
-    # 辺 -> [(面番号, 始点, 終点), ...]
+def collect_coplanar(mesh):
+    # 同一平面の2面に共有される辺について、面の隣接関係を集める
     edges = {}
-    for fi in range(obj.numFace):
-        face = obj.face[fi]
-        if face is None:
-            continue
-        index = list(face.index)
+    for fi, index in mesh.faces.items():
         n = len(index)
         for i in range(n):
             a = index[i]
             b = index[(i + 1) % n]
             if a == b:
                 continue
-            key = (a, b) if a < b else (b, a)
-            edges.setdefault(key, []).append((fi, a, b))
-
-    cache = {}
-    for (a, b), uses in edges.items():
-        if len(uses) != 2:
-            continue
-        (f1, a1, b1), (f2, a2, b2) = uses
-        if f1 == f2:
-            continue
-        # 2面で辺の向きが同じ場合は、片方が裏返っているので対象外
-        if a1 == a2:
-            continue
-        index1 = list(obj.face[f1].index)
-        index2 = list(obj.face[f2].index)
-        n1 = face_planar_normal(obj, f1, cache)
-        n2 = face_planar_normal(obj, f2, cache)
-        if n1 is None or n2 is None:
-            continue
-        dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]
-        dot = max(-1.0, min(1.0, dot))
-        angle = math.degrees(math.acos(dot))
-        if angle > ANGLE_TOL_DEG:
-            continue
-        # 辺 a1->b1 を境に2面を繋いだ輪郭
-        merged = chain(index1, b1, a1) + chain(index2, b2, a2)[1:-1]
-        merged = clean_index(merged)
-        # 同じ頂点が2回現れる形（穴のある形など）は統合しない
-        if len(merged) < 3 or len(set(merged)) != len(merged):
-            continue
-        return (f1, f2, merged)
-    return None
-
-
-def delete_edge(obj, candidate):
-    f1, f2, merged = candidate
-    material = obj.face[f1].material
-    new_fi = obj.addFace(merged)
-    obj.face[new_fi].material = material
-    for fi in sorted([f1, f2], reverse=True):
-        obj.deleteFace(fi, 1)
-
-
-def collect_edges(obj):
-    edges = {}
-    for fi in range(obj.numFace):
-        face = obj.face[fi]
-        if face is None:
-            continue
-        index = list(face.index)
-        n = len(index)
-        for i in range(n):
-            a = index[i]
-            b = index[(i + 1) % n]
-            if a == b:
-                continue
-            key = (a, b) if a < b else (b, a)
-            edges.setdefault(key, []).append((fi, a, b))
-    return edges
-
-
-def is_coplanar(obj, f1, f2, cache):
-    n1 = face_planar_normal(obj, f1, cache)
-    n2 = face_planar_normal(obj, f2, cache)
-    if n1 is None or n2 is None:
-        return False
-    dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]
-    dot = max(-1.0, min(1.0, dot))
-    return math.degrees(math.acos(dot)) <= ANGLE_TOL_DEG
-
-def find_region_candidate(obj):
-    # 同一平面の辺で繋がった面の集まりを探し、外周が単純な輪郭1つに
-    # なる場合は、その集まり全体を1面に置き換える。
-    # 2面ずつ統合すると、統合後の面が隣の面と辺以外の頂点も共有して
-    # しまい、途中で統合できなくなる場合があるため。
-    edges = collect_edges(obj)
-    cache = {}
+            edges.setdefault(edge_key(a, b), []).append((fi, a, b))
     adjacency = {}
     internal = {}
     for key, uses in edges.items():
@@ -356,12 +308,22 @@ def find_region_candidate(obj):
         (f1, a1, b1), (f2, a2, b2) = uses
         if f1 == f2 or a1 == a2:
             continue
-        if not is_coplanar(obj, f1, f2, cache):
+        n1 = face_planar_normal(mesh, f1)
+        if n1 is None:
+            continue
+        n2 = face_planar_normal(mesh, f2)
+        if n2 is None:
+            continue
+        dot = n1[0] * n2[0] + n1[1] * n2[1] + n1[2] * n2[2]
+        if dot < _COS_TOL:
             continue
         adjacency.setdefault(f1, set()).add(f2)
         adjacency.setdefault(f2, set()).add(f1)
         internal[key] = (f1, f2)
+    return adjacency, internal
 
+
+def components_of(adjacency):
     visited = set()
     for start in adjacency:
         if start in visited:
@@ -376,28 +338,50 @@ def find_region_candidate(obj):
                 if nb not in visited:
                     visited.add(nb)
                     stack.append(nb)
-        if len(component) < 2:
-            continue
-        comp = set(component)
-        internal_keys = [k for k, (f1, f2) in internal.items()
-                         if f1 in comp and f2 in comp]
-        # 外周の辺（向き付き）を集める
-        outgoing = {}
-        boundary_count = 0
+        if len(component) >= 2:
+            yield component
+
+
+def boundary_outgoing(mesh, component, comp, internal):
+    outgoing = {}
+    boundary_count = 0
+    for fi in component:
+        index = mesh.faces[fi]
+        n = len(index)
+        for i in range(n):
+            a = index[i]
+            b = index[(i + 1) % n]
+            if a == b:
+                continue
+            key = edge_key(a, b)
+            pair = internal.get(key)
+            if pair is not None and pair[0] in comp and pair[1] in comp:
+                continue
+            outgoing.setdefault(a, []).append(b)
+            boundary_count += 1
+    return outgoing, boundary_count
+
+
+def merge_coplanar_regions(mesh):
+    # 同一平面の面の集まりを、外周が単純な輪郭1つになるものについて
+    # 全て同時に1面へ置き換える。集まり同士は重ならない。
+    adjacency, internal = collect_coplanar(mesh)
+    if not internal:
+        return 0
+    # 面 -> その面が属する集まりの内部辺数（集まりごとに数える）
+    merges = []
+    comp_id = {}
+    components = list(components_of(adjacency))
+    for ci, component in enumerate(components):
         for fi in component:
-            index = list(obj.face[fi].index)
-            n = len(index)
-            for i in range(n):
-                a = index[i]
-                b = index[(i + 1) % n]
-                if a == b:
-                    continue
-                key = (a, b) if a < b else (b, a)
-                if key in internal and internal[key][0] in comp and internal[key][1] in comp:
-                    continue
-                outgoing.setdefault(a, []).append(b)
-                boundary_count += 1
-        # 外周が単純な輪郭でなければ（穴がある、一点で接している等）対象外
+            comp_id[fi] = ci
+    internal_count = [0] * len(components)
+    for f1, f2 in internal.values():
+        internal_count[comp_id[f1]] += 1
+    for ci, component in enumerate(components):
+        comp = set(component)
+        outgoing, boundary_count = boundary_outgoing(
+            mesh, component, comp, internal)
         if any(len(v) != 1 for v in outgoing.values()):
             continue
         if boundary_count != len(outgoing) or boundary_count < 3:
@@ -409,75 +393,85 @@ def find_region_candidate(obj):
             v = outgoing[v][0]
         if v != loop[0] or len(set(loop)) != len(loop):
             continue
-        return (component, loop, len(internal_keys))
-    return None
+        merges.append((component, loop, internal_count[ci]))
+    removed = 0
+    for component, loop, count in merges:
+        material = mesh.materials[component[0]]
+        for fi in component:
+            mesh.remove_face(fi)
+        mesh.add_face(loop, material)
+        removed += count
+    return removed
 
 
-def delete_region_edges(obj, candidate):
-    component, loop, count = candidate
-    material = obj.face[component[0]].material
-    new_fi = obj.addFace(loop)
-    obj.face[new_fi].material = material
-    for fi in sorted(component, reverse=True):
-        obj.deleteFace(fi, 1)
-    return count
+def chain(index, start, end):
+    i = index.index(start)
+    result = []
+    while True:
+        v = index[i % len(index)]
+        result.append(v)
+        if v == end:
+            return result
+        i += 1
 
 
-def count_hole_blocked_edges(obj):
-    # 同一平面の面の集まりの外周が複数の輪になる場合、その集まりの
-    # 内部の辺は、削除すると穴の開いた面ができるため削除できない。
-    # その辺の数を数える。
-    edges = collect_edges(obj)
-    cache = {}
-    adjacency = {}
-    internal = {}
-    for key, uses in edges.items():
+def merge_coplanar_pairs(mesh):
+    # 集まり全体では統合できなかった場合の、2面ずつの統合。
+    # 重ならない組をまとめて統合する。
+    adjacency, internal = collect_coplanar(mesh)
+    if not internal:
+        return 0
+    # 内部辺の向き付き使用箇所が必要なので辺を再収集する
+    uses_of = {}
+    for fi, index in mesh.faces.items():
+        n = len(index)
+        for i in range(n):
+            a = index[i]
+            b = index[(i + 1) % n]
+            if a == b:
+                continue
+            key = edge_key(a, b)
+            if key in internal:
+                uses_of.setdefault(key, []).append((fi, a, b))
+    used = set()
+    merges = []
+    for key, uses in uses_of.items():
         if len(uses) != 2:
             continue
         (f1, a1, b1), (f2, a2, b2) = uses
-        if f1 == f2 or a1 == a2:
+        if f1 in used or f2 in used:
             continue
-        if not is_coplanar(obj, f1, f2, cache):
+        merged = chain(mesh.faces[f1], b1, a1) + \
+            chain(mesh.faces[f2], b2, a2)[1:-1]
+        merged = clean_index(merged)
+        if len(merged) < 3 or len(set(merged)) != len(merged):
             continue
-        adjacency.setdefault(f1, set()).add(f2)
-        adjacency.setdefault(f2, set()).add(f1)
-        internal[key] = (f1, f2)
+        used.add(f1)
+        used.add(f2)
+        merges.append((f1, f2, merged))
+    for f1, f2, merged in merges:
+        material = mesh.materials[f1]
+        mesh.remove_face(f1)
+        mesh.remove_face(f2)
+        mesh.add_face(merged, material)
+    return len(merges)
 
+
+def count_hole_blocked_edges(mesh):
+    adjacency, internal = collect_coplanar(mesh)
     count = 0
-    visited = set()
-    for start in adjacency:
-        if start in visited:
-            continue
-        component = []
-        stack = [start]
-        visited.add(start)
-        while stack:
-            fi = stack.pop()
-            component.append(fi)
-            for nb in adjacency.get(fi, ()):
-                if nb not in visited:
-                    visited.add(nb)
-                    stack.append(nb)
-        if len(component) < 2:
-            continue
-        comp = set(component)
-        internal_keys = [k for k, (f1, f2) in internal.items()
-                         if f1 in comp and f2 in comp]
-        outgoing = {}
-        boundary_count = 0
+    comp_id = {}
+    components = list(components_of(adjacency))
+    for ci, component in enumerate(components):
         for fi in component:
-            index = list(obj.face[fi].index)
-            n = len(index)
-            for i in range(n):
-                a = index[i]
-                b = index[(i + 1) % n]
-                if a == b:
-                    continue
-                key = (a, b) if a < b else (b, a)
-                if key in internal and internal[key][0] in comp and internal[key][1] in comp:
-                    continue
-                outgoing.setdefault(a, []).append(b)
-                boundary_count += 1
+            comp_id[fi] = ci
+    internal_count = [0] * len(components)
+    for f1, f2 in internal.values():
+        internal_count[comp_id[f1]] += 1
+    for ci, component in enumerate(components):
+        comp = set(component)
+        outgoing, boundary_count = boundary_outgoing(
+            mesh, component, comp, internal)
         if any(len(v) != 1 for v in outgoing.values()):
             continue
         if boundary_count != len(outgoing):
@@ -493,8 +487,46 @@ def count_hole_blocked_edges(obj):
                 seen.add(v)
                 v = outgoing[v][0]
         if loops > 1:
-            count += len(internal_keys)
+            count += internal_count[ci]
     return count
+
+
+def load_mesh(obj):
+    positions = []
+    for vi in range(obj.numVertex):
+        vert = obj.vertex[vi]
+        if vert is None:
+            positions.append(None)
+        else:
+            p = vert.getPos()
+            positions.append((p.x, p.y, p.z))
+    faces = {}
+    materials = {}
+    for fi in range(obj.numFace):
+        face = obj.face[fi]
+        if face is None:
+            continue
+        index = list(face.index)
+        # 削除済みの面は、頂点番号列が空の面として残っている
+        if not index:
+            continue
+        faces[fi] = index
+        materials[fi] = face.material
+    return Mesh(positions, faces, materials)
+
+
+def write_back(obj, mesh, original_face_count):
+    # 結果の面を先に全て追加してから、元の面を降順に削除する。
+    # 頂点番号は元のまま使う。
+    for fi in sorted(mesh.faces):
+        new_fi = obj.addFace(mesh.faces[fi])
+        obj.face[new_fi].material = mesh.materials[fi]
+    for fi in range(original_face_count - 1, -1, -1):
+        face = obj.face[fi]
+        if face is not None and list(face.index):
+            obj.deleteFace(fi, 1)
+    # 空き枠を詰めて、頂点・面のインデックスを切り詰める
+    obj.compact()
 
 
 def main():
@@ -507,31 +539,32 @@ def main():
         MQSystem.messageBox("選択オブジェクトは編集不可のため、処理を行いませんでした。")
         return
 
-    merged = merge_duplicate_vertices(obj)
+    original_face_count = obj.numFace
+    mesh = load_mesh(obj)
+
+    merged = merge_duplicate_vertices(mesh)
 
     removed_vertices = 0
     removed_edges = 0
-    # 1つ消すごとに再判定し、候補がなくなったら終わる
     while True:
-        vi = find_vertex_candidate(obj)
-        if vi is not None:
-            delete_vertex(obj, vi)
-            removed_vertices += 1
+        removed_vertices += remove_collinear_vertices(mesh)
+        count = merge_coplanar_regions(mesh)
+        if count:
+            removed_edges += count
             continue
-        region = find_region_candidate(obj)
-        if region is not None:
-            removed_edges += delete_region_edges(obj, region)
-            continue
-        candidate = find_edge_candidate(obj)
-        if candidate is not None:
-            delete_edge(obj, candidate)
-            removed_edges += 1
+        count = merge_coplanar_pairs(mesh)
+        if count:
+            removed_edges += count
             continue
         break
 
+    hole_blocked = count_hole_blocked_edges(mesh)
+
+    if merged or removed_vertices or removed_edges:
+        write_back(obj, mesh, original_face_count)
+
     print("merged duplicate vertices:", merged)
     print("removed vertices:", removed_vertices)
-    hole_blocked = count_hole_blocked_edges(obj)
     print("removed edges:", removed_edges)
     print("hole-blocked edges:", hole_blocked)
     MQSystem.messageBox(
